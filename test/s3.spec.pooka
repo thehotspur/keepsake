@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module s3_test
+
+import keepsake/s3
+import pooka/env
+import pooka/file
+import pooka/http
+
+// AWS's worked example for a signed GET (Signature Version 4, S3 docs,
+// "Example: GET Object"), with its published signature.
+test "requests are signed as AWS's published example is" {
+  let bucket = s3.Bucket(
+    "https://examplebucket.s3.amazonaws.com",
+    "us-east-1",
+    "examplebucket",
+    "AKIAIOSFODNN7EXAMPLE",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+  )
+  let assert Ok(request) = http.get(
+    "https://examplebucket.s3.amazonaws.com/test.txt"
+  )
+  let signed = s3.sign(
+    bucket,
+    request,
+    [#("Range", "bytes=0-9")],
+    "20130524T000000Z"
+  )
+  assert signed.header("authorization") == Some(
+    "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+  )
+  assert signed.header("x-amz-content-sha256") == Some(
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  )
+}
+
+test "keys are checked before any request is made" {
+  let bucket = s3.Bucket("http://127.0.0.1:1", "us-east-1", "b", "k", "s")
+  assert bucket.read("../escape") == Error("Invalid storage key")
+  assert bucket.delete("nested/key") == Error("Invalid storage key")
+}
+
+// Runs against a real service when KEEPSAKE_S3_ENDPOINT names one (for
+// example MinIO in Docker), with KEEPSAKE_S3_BUCKET, KEEPSAKE_S3_ACCESS_KEY
+// and KEEPSAKE_S3_SECRET_KEY. Without them it checks nothing. Emulators
+// often accept any signature; the AWS example above checks signing.
+test "an S3 bucket keeps the storage contract" {
+  match env.get("KEEPSAKE_S3_ENDPOINT") {
+    Ok(Some(endpoint)) -> _contract(endpoint)
+    _ -> Nil
+  }
+}
+
+_contract(endpoint: String) -> Nil {
+  let setting = fn(name) {
+    let assert Ok(Some(found)) = env.get(name)
+    found
+  }
+  let bucket = s3.Bucket(
+    endpoint,
+    "us-east-1",
+    setting("KEEPSAKE_S3_BUCKET"),
+    setting("KEEPSAKE_S3_ACCESS_KEY"),
+    setting("KEEPSAKE_S3_SECRET_KEY")
+  )
+  let first = "build/s3-original"
+  let second = "build/s3-replacement"
+  let _ = bucket.delete("cover-1")
+  assert file.write(first, "one") == Ok(Nil)
+  assert bucket.put("cover-1", first) == Ok(Nil)
+  // The bucket owns the object now.
+  assert file.is_file(first) == Ok(False)
+  assert bucket.read("cover-1") == Ok(<<"one":utf8>>)
+  assert file.write(second, "two") == Ok(Nil)
+  assert bucket.put("cover-1", second) == Error(
+    "the destination already exists"
+  )
+  assert bucket.read("cover-1") == Ok(<<"one":utf8>>)
+  assert file.read(second) == Ok("two")
+  assert bucket.delete("cover-1") == Ok(Nil)
+  assert bucket.read("cover-1") == Error("No stored object")
+  // Deleting what is not there is fine, as with local files.
+  assert bucket.delete("cover-1") == Ok(Nil)
+  assert file.delete(second) == Ok(Nil)
+}

@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// A place for each uploaded file, and a label on every place.
+////
+//// Keepsake keeps finished files under keys your application chooses. Every
+//// store, on local disk (`Local`) or in a bucket (`keepsake/s3`), keeps the
+//// same promises:
+////
+//// - `put` takes a completed file and owns it afterwards. The source file
+////   is gone once `put` succeeds.
+//// - `put` never replaces an object. A key that is taken stays as it is,
+////   so two uploads cannot overwrite each other.
+//// - Keys are checked with `valid_key` before anything is touched, so a
+////   key can never reach outside the store.
+////
+//// To replace an object, put the new one under a fresh key, point your
+//// record at it, then delete the old key. A reader sees the old file or
+//// the new one, never half of each.
+////
+//// ```pooka
+//// module main
+////
+//// import keepsake
+//// import pooka/file
+////
+//// main() {
+////   let covers = keepsake.Local("storage/covers")
+////   let assert Ok(Nil) = file.write("upload.tmp", "a picture")
+////
+////   let assert Ok(Nil) = covers.put("cover-1", "upload.tmp")
+////   assert covers.read("cover-1") == Ok(<<"a picture":utf8>>)
+////   // The store owns the file now, and will not replace it.
+////   assert file.is_file("upload.tmp") == Ok(False)
+////   assert covers.put("cover-1", "upload.tmp") != Ok(Nil)
+////
+////   let assert Ok(Nil) = covers.delete("cover-1")
+//// }
+//// ```
+
+module keepsake
+
+import pooka/crypto
+import pooka/encoding
+import pooka/file.{FileError}
+import pooka/list
+import pooka/path
+import pooka/string
+
+/// Anything that keeps objects under keys. Write your code against `Store`
+/// and choose `Local` or `s3.Bucket` when the application starts.
+interface Store {
+  /// Take the completed file at `source` and keep it under `key`. On
+  /// success the store owns it and `source` is gone. A key that is
+  /// already taken is refused with `"the destination already exists"`.
+  put(key: String, source: String) -> Result(Nil, String)
+
+  /// The object's bytes, or `Error("No stored object")` when there is none.
+  read(key: String) -> Result(BitArray, String)
+
+  /// Forget the object. Deleting a key that holds nothing is not an error
+  /// for a bucket, and an error for local disk.
+  delete(key: String) -> Result(Nil, String)
+}
+
+/// A flat directory of objects, one file per key. Keep it outside any
+/// public assets directory, and let only the application write to it.
+///
+/// ```pooka
+/// module main
+///
+/// import keepsake
+///
+/// main() {
+///   let avatars = keepsake.Local("storage/avatars")
+///   // A checked path, for streaming a large object yourself.
+///   assert avatars.location("ada-1") == Ok("storage/avatars/ada-1")
+///   assert avatars.location("../secrets") == Error("Invalid storage key")
+/// }
+/// ```
+class Local(root: String) with Store {
+  put(key: String, source: String) -> Result(Nil, String) {
+    let destination = location(key)?
+    move_file(source, destination)
+  }
+
+  read(key: String) -> Result(BitArray, String) {
+    let target = location(key)?
+    match file.read_bytes(target) {
+      Ok(bytes) -> Ok(bytes)
+      Error(_) -> Error("No stored object")
+    }
+  }
+
+  delete(key: String) -> Result(Nil, String) {
+    let target = location(key)?
+    match file.delete(target) {
+      Ok(Nil) -> Ok(Nil)
+      Error(_) -> Error("Could not delete the stored object")
+    }
+  }
+
+  /// The file that holds `key`, once the key is checked. Use it to stream
+  /// a large object instead of reading it whole.
+  location(key: String) -> Result(String, String) {
+    match valid_key(key) {
+      True -> Ok(path.join([root, key]))
+      False -> Error("Invalid storage key")
+    }
+  }
+}
+
+/// Keys are 1 to 120 ASCII letters, digits, `-` and `_`, starting with a
+/// letter or digit. That makes them safe as file names and as object names
+/// in any bucket, with nothing to escape.
+///
+/// ```pooka
+/// module main
+///
+/// import keepsake
+///
+/// main() {
+///   assert keepsake.valid_key("9780141439471-x7Qa")
+///   assert !keepsake.valid_key("covers/1")
+///   assert !keepsake.valid_key(".hidden")
+///   assert !keepsake.valid_key("")
+/// }
+/// ```
+valid_key(key: String) -> Bool {
+  let chars = string.to_list(key)
+  string.length(key) <= 120 && match chars {
+    [first, ..rest] -> _alphanumeric(first) && list.all(rest, fn(char) {
+      _alphanumeric(char) || char == 45 || char == 95
+    })
+    [] -> False
+  }
+}
+
+_alphanumeric(char: Int) -> Bool {
+  char >= 48 && char <= 57 || char >= 65 && char <= 90 || char >= 97 && char <= 122
+}
+
+/// Move a completed file to `destination`, creating its directories, and
+/// never replacing a file already there. Across filesystems the file is
+/// copied, and the copy appears complete or not at all.
+///
+/// The destination is used as given. When any part of it comes from
+/// outside, use a `Local` store and a key instead.
+///
+/// ```pooka
+/// module main
+///
+/// import keepsake
+/// import pooka/file
+///
+/// main() {
+///   // Start from nothing, so the example can run again.
+///   let _ = file.delete("kept/final.txt")
+///   let assert Ok(Nil) = file.write("draft.txt", "first")
+///   let assert Ok(Nil) = keepsake.move_file("draft.txt", "kept/final.txt")
+///   assert file.read("kept/final.txt") == Ok("first")
+/// }
+/// ```
+move_file(source: String, destination: String) -> Result(Nil, String) {
+  let _ = match file.create_directories(path.dirname(destination)) {
+    Ok(Nil) -> Ok(Nil)
+    Error(FileError(_, reason)) -> Error(reason)
+  }?
+  // A hard link claims the destination atomically and never replaces it.
+  let linked = match file.hard_link(source, destination) {
+    Error(FileError(_, "exdev")) -> _publish_copy(source, destination)
+    Ok(Nil) -> Ok(Nil)
+    Error(FileError(_, reason)) -> Error(reason)
+  }
+  match linked {
+    Ok(Nil) -> {
+      let _ = file.delete(source)
+      Ok(Nil)
+    }
+    Error("eexist") -> Error("the destination already exists")
+    Error(reason) -> Error(reason)
+  }
+}
+
+// Across filesystems, copy beside the destination under a random hidden
+// name, then publish the complete copy with a hard link. Readers never see
+// a partly copied destination.
+_publish_copy(source: String, destination: String) -> Result(Nil, String) {
+  let staged = path.join([
+    path.dirname(destination),
+    ".keepsake-" + encoding.to_hex(crypto.random_bytes(16)),
+  ])
+  let published = match file.copy(source, staged) {
+    Ok(Nil) -> match file.hard_link(staged, destination) {
+      Ok(Nil) -> Ok(Nil)
+      Error(FileError(_, reason)) -> Error(reason)
+    }
+    Error(FileError(_, reason)) -> Error(reason)
+  }
+  let _ = file.delete(staged)
+  published
+}

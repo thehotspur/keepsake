@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Keep objects in an S3-compatible bucket (Amazon S3, MinIO, Cloudflare
+//// R2 and others) with the same promises as `keepsake.Local`:
+////
+//// - `put` sends the completed file, then deletes it: the bucket owns it.
+//// - `put` never replaces an object. It asks the service to refuse a key
+////   that is taken (`If-None-Match: *`), so two uploads cannot overwrite
+////   each other.
+//// - Keys are checked with `keepsake.valid_key` before any request.
+////
+//// Requests are signed with AWS Signature Version 4 and use path-style
+//// URLs (`endpoint/bucket/key`). Each object travels in one request and is
+//// read whole into memory. That suits covers and avatars; very large files
+//// would need multipart uploads, which this adapter does not do.
+////
+//// HTTPS endpoints are checked against the operating system's trusted
+//// certificates.
+////
+//// ```pooka
+//// module main
+////
+//// import keepsake
+//// import keepsake/s3
+//// import pooka/env
+////
+//// main() {
+////   // Set S3_ACCESS_KEY and S3_SECRET_KEY to a key pair for the bucket.
+////   // Without them the service refuses the request and the error prints.
+////   let access_key = _setting("S3_ACCESS_KEY")
+////   let secret_key = _setting("S3_SECRET_KEY")
+////   let covers: keepsake.Store = s3.Bucket(
+////     "https://s3.eu-west-1.amazonaws.com",
+////     "eu-west-1",
+////     "bookshop-covers",
+////     access_key,
+////     secret_key
+////   )
+////   echo covers.read("cover-1")
+//// }
+////
+//// _setting(name: String) -> String {
+////   match env.get(name) {
+////     Ok(Some(value)) -> value
+////     _ -> ""
+////   }
+//// }
+//// ```
+
+module s3
+
+import keepsake
+import pooka/bit_array
+import pooka/calendar
+import pooka/crypto
+import pooka/encoding
+import pooka/file
+import pooka/hash
+import pooka/http
+import pooka/httpc
+import pooka/int
+import pooka/list
+import pooka/string
+
+/// One bucket at `endpoint`, such as `https://s3.eu-west-1.amazonaws.com`
+/// or `http://127.0.0.1:9000` for a local MinIO, signed for `region` with
+/// an access key pair that may read, write and delete in it.
+class Bucket(
+  endpoint: String,
+  region: String,
+  bucket: String,
+  access_key: String,
+  secret_key: String
+) with keepsake.Store {
+  put(key: String, source: String) -> Result(Nil, String) {
+    let bytes = match file.read_bytes(source) {
+      Ok(found) -> Ok(found)
+      Error(_) -> Error("Could not read the file to store")
+    }?
+    let response = _send(
+      Bucket(endpoint, region, bucket, access_key, secret_key),
+      http.Put(),
+      key,
+      bytes,
+      [#("if-none-match", "*")]
+    )?
+    match response.status {
+      200 -> {
+        let _ = file.delete(source)
+        Ok(Nil)
+      }
+      // 409 is what some services answer to a conditional write in flight.
+      status if status == 412 || status == 409 -> Error(
+        "the destination already exists"
+      )
+      status -> Error(_failure("store", status, response.body))
+    }
+  }
+
+  read(key: String) -> Result(BitArray, String) {
+    let response = _send(
+      Bucket(endpoint, region, bucket, access_key, secret_key),
+      http.Get(),
+      key,
+      <<>>,
+      []
+    )?
+    match response.status {
+      200 -> Ok(response.body)
+      404 -> Error("No stored object")
+      status -> Error(_failure("read", status, response.body))
+    }
+  }
+
+  delete(key: String) -> Result(Nil, String) {
+    let response = _send(
+      Bucket(endpoint, region, bucket, access_key, secret_key),
+      http.Delete(),
+      key,
+      <<>>,
+      []
+    )?
+    match response.status {
+      // S3 answers 204 whether or not the object was there.
+      status if status == 200 || status == 204 -> Ok(Nil)
+      status -> Error(_failure("delete", status, response.body))
+    }
+  }
+}
+
+_failure(action: String, status: Int, body: BitArray) -> String {
+  // S3 explains itself in a short XML <Code>; keep that, not the whole body.
+  let code = match bit_array.to_string(body) {
+    Ok(text) -> match string.split_once(text, "<Code>") {
+      Some(#(_, rest)) -> match string.split_once(rest, "</Code>") {
+        Some(#(found, _)) -> " (" + found + ")"
+        None -> ""
+      }
+      None -> ""
+    }
+    Error(_) -> ""
+  }
+  "Could not " + action + " the object: HTTP " + int.to_string(status) + code
+}
+
+_send(
+  bucket: Bucket,
+  method: http.Method,
+  key: String,
+  body: BitArray,
+  extra: List(#(String, String))
+) -> Result(http.Response, String) {
+  let _ = match keepsake.valid_key(key) {
+    True -> Ok(Nil)
+    False -> Error("Invalid storage key")
+  }?
+  let base = match string.ends_with(bucket.endpoint, "/") {
+    True -> string.drop_end(bucket.endpoint, 1)
+    False -> bucket.endpoint
+  }
+  let path = "/" + bucket.bucket + "/" + key
+  let request = match http.get(base + path) {
+    Ok(found) if found.scheme == "https" || found.scheme == "http" -> Ok(found)
+    _ -> Error("The object store endpoint must be an http or https URL")
+  }?
+  let signed = sign(
+    bucket,
+    request.with_method(method).with_body(body),
+    extra,
+    calendar.now().to_compact()
+  )
+  let options = httpc.defaults().with_timeout(30000).with_connect_timeout(5000)
+  match httpc.send_with(signed, options) {
+    Ok(response) -> Ok(response)
+    Error(problem) -> Error(
+      "Could not reach the object store: " + httpc.describe(problem)
+    )
+  }
+}
+
+/// Add the Signature Version 4 headers to `request`, signed at `stamp`
+/// (`YYYYMMDDTHHMMSSZ`, UTC). Every request the bucket sends is signed
+/// this way; it is public so the signing can be checked against AWS's
+/// published examples, as here.
+///
+/// ```pooka
+/// module main
+///
+/// import keepsake/s3
+/// import pooka/http
+///
+/// main() {
+///   let bucket = s3.Bucket(
+///     "https://examplebucket.s3.amazonaws.com",
+///     "us-east-1",
+///     "examplebucket",
+///     "AKIAIOSFODNN7EXAMPLE",
+///     "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+///   )
+///   let assert Ok(request) = http.get(
+///     "https://examplebucket.s3.amazonaws.com/test.txt"
+///   )
+///   let signed = s3.sign(
+///     bucket,
+///     request,
+///     [#("Range", "bytes=0-9")],
+///     "20130524T000000Z"
+///   )
+///   echo signed.header("authorization")
+/// }
+/// ```
+sign(
+  bucket: Bucket,
+  request: http.Request,
+  extra: List(#(String, String)),
+  stamp: String
+) -> http.Request {
+  let day = string.slice(stamp, 0, 8)
+  let payload = _hex(hash.sha256(request.body))
+  let host = match request.port {
+    Some(port) if !_default_port(request.scheme, port) -> request.host + ":" + int.to_string(
+      port
+    )
+    _ -> request.host
+  }
+  let headers = list.sort_by(
+    [
+      #("host", host),
+      #("x-amz-content-sha256", payload),
+      #("x-amz-date", stamp),
+      ..list.map(extra, fn(pair: #(String, String)) {
+        #(string.lowercase(pair.0), string.trim(pair.1))
+      })
+    ],
+    fn(left: #(String, String), right: #(String, String)) {
+      string.compare(left.0, right.0)
+    }
+  )
+  let names = string.join(
+    list.map(headers, fn(pair: #(String, String)) { pair.0 }),
+    ";"
+  )
+  let canonical = string.join(
+    [
+      http.method_to_string(request.method),
+      request.path,
+      "",
+      string.join(
+        list.map(headers, fn(pair: #(String, String)) {
+          pair.0 + ":" + pair.1 + "\n"
+        }),
+        ""
+      ),
+      names,
+      payload
+    ],
+    "\n"
+  )
+  let scope = day + "/" + bucket.region + "/s3/aws4_request"
+  let summary = string.join(
+    [
+      "AWS4-HMAC-SHA256",
+      stamp,
+      scope,
+      _hex(hash.sha256(bit_array.from_string(canonical)))
+    ],
+    "\n"
+  )
+  let key = list.fold(
+    [day, bucket.region, "s3", "aws4_request"],
+    bit_array.from_string("AWS4" + bucket.secret_key),
+    fn(secret, part) { _hmac(secret, bit_array.from_string(part)) }
+  )
+  let signature = _hex(_hmac(key, bit_array.from_string(summary)))
+  // httpc writes the Host header itself, from the URL, the same way.
+  list.fold(
+    list.filter(headers, fn(pair: #(String, String)) { pair.0 != "host" }),
+    request,
+    fn(built: http.Request, pair: #(String, String)) {
+      built.with_header(pair.0, pair.1)
+    }
+  ).with_header(
+    "authorization",
+    "AWS4-HMAC-SHA256 Credential=" + bucket.access_key + "/" + scope + ", SignedHeaders=" + names + ", Signature=" + signature
+  )
+}
+
+_default_port(scheme: String, port: Int) -> Bool {
+  scheme == "https" && port == 443 || scheme == "http" && port == 80
+}
+
+_hex(bytes: BitArray) -> String {
+  encoding.to_hex(bytes)
+}
+
+_hmac(key: BitArray, data: BitArray) -> BitArray {
+  crypto.hmac(crypto.Algorithm.Sha256, key, data)
+}

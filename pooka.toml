@@ -1,0 +1,14 @@
+name = "keepsake"
+version = "1.0.0"
+description = "Keep uploaded files under checked keys, on local disk or in an S3-compatible bucket"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "thehotspur", repo = "keepsake" }
+links = [
+  { title = "Issues", href = "https://github.com/thehotspur/keepsake/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
+pooka_http = ">= 1.0.0 and < 2.0.0"
+pooka_httpc = ">= 1.0.0 and < 2.0.0"

@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module keepsake_test
+
+import keepsake
+import pooka/file
+
+test "a local object transfers ownership and cannot be overwritten" {
+  let local = keepsake.Local("build/storage-test")
+  let assert Ok(target) = local.location("cover-1")
+  let first = "build/storage-original"
+  let second = "build/storage-replacement"
+  let _ = file.delete(target)
+  assert file.write(first, "one") == Ok(Nil)
+  assert local.put("cover-1", first) == Ok(Nil)
+  assert file.is_file(first) == Ok(False)
+  assert file.write(second, "two") == Ok(Nil)
+  assert local.put("cover-1", second) == Error("the destination already exists")
+  assert file.read(target) == Ok("one")
+  assert local.read("cover-1") == Ok(<<"one":utf8>>)
+  assert local.read("cover-2") == Error("No stored object")
+  assert file.read(second) == Ok("two")
+  assert local.delete("cover-1") == Ok(Nil)
+  assert file.delete(second) == Ok(Nil)
+  assert file.is_file(target) == Ok(False)
+}
+
+test "storage rejects path components and hidden keys" {
+  let local = keepsake.Local("build/storage-test")
+  assert local.location("../private") == Error("Invalid storage key")
+  assert local.location("/absolute") == Error("Invalid storage key")
+  assert local.location("nested/file") == Error("Invalid storage key")
+  assert local.location(".hidden") == Error("Invalid storage key")
+  assert local.location("encoded%2fslash") == Error("Invalid storage key")
+  assert local.location("windows\\path") == Error("Invalid storage key")
+}
+
+test "valid keys are short, plain and start with a letter or digit" {
+  assert keepsake.valid_key("a")
+  assert keepsake.valid_key("9780141439471-x7Qa_2")
+  assert !keepsake.valid_key("")
+  assert !keepsake.valid_key("-leading")
+  assert !keepsake.valid_key("_leading")
+  assert !keepsake.valid_key("with space")
+  assert !keepsake.valid_key("café")
+  assert keepsake.valid_key(_repeat("a", 120))
+  assert !keepsake.valid_key(_repeat("a", 121))
+}
+
+test "moving a file creates its directories and never replaces one" {
+  let _ = file.delete("build/moved/deep/one.txt")
+  assert file.write("build/move-source", "one") == Ok(Nil)
+  assert keepsake.move_file("build/move-source", "build/moved/deep/one.txt") == Ok(
+    Nil
+  )
+  assert file.read("build/moved/deep/one.txt") == Ok("one")
+  assert file.write("build/move-source", "two") == Ok(Nil)
+  assert keepsake.move_file("build/move-source", "build/moved/deep/one.txt") == Error(
+    "the destination already exists"
+  )
+  assert file.read("build/moved/deep/one.txt") == Ok("one")
+  assert keepsake.move_file("build/missing", "build/moved/two.txt") == Error(
+    "enoent"
+  )
+  assert file.delete("build/move-source") == Ok(Nil)
+  assert file.delete("build/moved/deep/one.txt") == Ok(Nil)
+}
+
+test "a store is used through its interface" {
+  let store: keepsake.Store = keepsake.Local("build/storage-interface")
+  let _ = store.delete("note")
+  assert file.write("build/interface-source", "kept") == Ok(Nil)
+  assert store.put("note", "build/interface-source") == Ok(Nil)
+  assert store.read("note") == Ok(<<"kept":utf8>>)
+  assert store.delete("note") == Ok(Nil)
+  assert store.delete("note") == Error("Could not delete the stored object")
+}
+
+_repeat(text: String, times: Int) -> String {
+  match times {
+    0 -> ""
+    _ -> text + _repeat(text, times - 1)
+  }
+}
